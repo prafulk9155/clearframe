@@ -18,10 +18,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY scripts/download_model.sh scripts/
 RUN if [ "$WITH_LAMA" = "1" ]; then bash scripts/download_model.sh "$LAMA_MODEL_PATH"; fi
 
+# MI-GAN (13 MB) ships with the repo, so AI works even on a 512 MB free instance
+COPY models models
 COPY app app
 COPY static static
 
-RUN useradd -r -u 10001 app && chown -R app /app
+RUN useradd -r -u 10001 app
 USER app
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \

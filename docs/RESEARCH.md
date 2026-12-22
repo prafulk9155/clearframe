@@ -19,7 +19,7 @@ whether they run on GPU servers or in the browser.
 | Segmentation models (SAM, YOLO-seg, watermark detectors) | Commercial tools | Best automatic results; heavy |
 
 ClearFrame implements the first three: brush/box, top-hat in ROI for images,
-and gradient-median + edge-persistence for video (the multi-frame idea applied to
+and signed-gradient median + frozen-pixel check for video (the multi-frame idea applied to
 frames instead of a stock-photo collection).
 
 ## Stage 2 — Inpainting
@@ -28,33 +28,39 @@ frames instead of a stock-photo collection).
 |---|---|---|---|
 | OpenCV Telea / Navier–Stokes | 2004 | OK for thin text on smooth areas; blurs texture | ~ms on CPU |
 | **LaMa** (Fourier convolutions) | WACV 2022 | Excellent for watermarks; global receptive field handles big holes & repeated texture | ~0.5–2 s / 512² on CPU, ~50 ms GPU |
+| **MI-GAN** | ICCV 2023 | Good on small and medium marks; artefacts on big holes | ~1 s / 512² on 1 CPU core, 13 MB |
 | Stable Diffusion inpaint / SDXL | 2022+ | Can hallucinate new content; overkill & slower for watermarks | GPU required |
 | ProPainter / E2FGVI (video) | 2022–23 | Flow-guided propagation — copies real pixels from other frames; temporally stable | GPU required |
 
 LaMa is the de-facto engine behind IOPaint / lama-cleaner and most "remove
-watermark" sites. ClearFrame ships it as an ONNX model (Apache-2.0, ~208 MB).
+watermark" sites. ClearFrame can use it as an ONNX model (Apache-2.0,
+~208 MB); MI-GAN (MIT) is included in the repo and is the default without LaMa.
 
-**Crop strategy (from IOPaint):** run the model only on a square crop around
-the mask with generous context, resize to 512, inpaint, resize back, and paste
-*only the masked pixels*. This keeps 4K frames fast and leaves every
-unmasked pixel bit-exact.
+**Tiling:** the models take 512×512 only. One crop around *all* marks resized to 512
+blurs badly (two corners of a 12 MP photo: ~8×). Instead marks are grouped, and each
+group is covered with overlapping, cross-faded 512 px tiles at native resolution. Only
+holes thicker than ~144 px are downscaled. *Only masked pixels* are pasted back.
 
 ## Stage 3 — Refinement (what separates "pro" output from obvious edits)
 
 1. **Feathered composite** — soft alpha at the mask border removes seams.
 2. **Grain synthesis** — inpainted regions are unnaturally clean. Measure noise
    (MAD of high-pass) in a ring around the hole and re-inject it.
-3. **Colour transfer** — LAB mean/std matching from the ring corrects drift.
-4. **Edge-preserving smoothing** (bilateral) inside the hole removes model artefacts.
+   Only the part that is missing, measured in the calmest blocks so texture is not counted.
+3. **Border matching** — the difference between fill and photo along the border,
+   extrapolated smoothly into the hole, removes brightness and colour drift.
+
+All three are measured per mark: each one sits on a different background.
 
 ## Video specifics
 
 Frame-by-frame image inpainting flickers. Options in order of quality:
 
 1. Flow-guided video inpainting (ProPainter) — best; GPU only.
-2. **Adaptive temporal blend** (ClearFrame default on CPU) — blend each fill with
-   the previous one, weighted by how much the surrounding ring changed. Static
-   shots become rock-steady; on motion/cuts the blend switches off (no ghosting).
+2. **Motion propagation** (ClearFrame, CPU) — track the camera motion around the mark,
+   warp the previous finished frame, fill the hole from it. What slides under the mark
+   is then real footage. The ring around the hole is checked in every frame; on a cut
+   or mismatch the model repaints.
 3. Plain per-frame — flickers.
 
 ## Semi-transparent marks: reverse alpha blending

@@ -1,11 +1,12 @@
 """Post-inpainting refinement and output filters.
 
-Raw inpainting output has three typical tells, which this module fixes:
+Raw inpainting output has typical tells, which this module fixes *per mark* (each mark
+sits on a different background, so global statistics would be wrong for all of them):
 
-1. Hard seams at the mask border      -> feathered alpha composite
-2. "Plastic" smooth fill (no grain)   -> re-synthesise sensor noise measured
-                                         in a ring around the hole
-3. Slight colour/brightness drift     -> mean/std transfer in LAB from the ring
+1. Brightness/colour step at the border -> smooth correction field extrapolated from the
+   difference between fill and photo just outside the hole
+2. "Plastic" smooth fill                -> add only the sensor noise that is missing
+3. Hard edge                            -> short feather, outward from the hole
 
 Then an optional global look ("preset") is applied to the whole frame.
 """
@@ -15,67 +16,78 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from .engines import mask_groups, pad_box
+
 PRESETS = ("none", "natural", "crisp", "vivid", "matte")
 
 
-def _ring(mask: np.ndarray, width: int) -> np.ndarray:
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * width + 1, 2 * width + 1))
-    return cv2.dilate(mask, k) & ~cv2.dilate(mask, np.ones((3, 3), np.uint8))
+def _dilate(mask: np.ndarray, r: int) -> np.ndarray:
+    return cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)))
 
 
-def _color_match(result, mask_b, ring_b, amount):
-    if ring_b.sum() < 50 or mask_b.sum() < 10:
-        return result
-    lab = cv2.cvtColor(result, cv2.COLOR_BGR2LAB).astype(np.float32)
-    for c in range(3):
-        ch = lab[:, :, c]
-        r_mu, r_sd = ch[ring_b].mean(), ch[ring_b].std() + 1e-3
-        h_mu, h_sd = ch[mask_b].mean(), ch[mask_b].std() + 1e-3
-        matched = (ch[mask_b] - h_mu) * np.clip(r_sd / h_sd, 0.5, 2.0) + r_mu
-        ch[mask_b] = ch[mask_b] * (1 - amount) + matched * amount
-    return cv2.cvtColor(np.clip(lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+def ring(mask: np.ndarray, width: int) -> np.ndarray:
+    """Pixels just outside the hole, skipping a 1px anti-aliased rim."""
+    return _dilate(mask, width) & ~_dilate(mask, 1)
 
 
-def _grain(result, original, mask_b, ring_b, amount, seed=0):
-    if ring_b.sum() < 50:
-        return result
-    gray = cv2.cvtColor(original, cv2.COLOR_BGR2GRAY).astype(np.float32)
+def _noise_sigma(gray: np.ndarray, sel: np.ndarray) -> float:
+    """Sensor-noise level. Uses the calmest quarter of 8x8 blocks, so texture isn't counted."""
     hf = gray - cv2.GaussianBlur(gray, (0, 0), 1.2)
-    sigma = float(np.median(np.abs(hf[ring_b]))) * 1.4826  # robust (MAD) noise estimate
-    if sigma < 0.3:
-        return result
-    rng = np.random.default_rng(seed)
-    noise = rng.normal(0, sigma * amount, result.shape[:2]).astype(np.float32)
-    noise = cv2.GaussianBlur(noise, (0, 0), 0.6)
-    out = result.astype(np.float32)
-    out[mask_b] += noise[mask_b][:, None]
-    return np.clip(out, 0, 255).astype(np.uint8)
+    f = sel.astype(np.float32)
+    n = cv2.boxFilter(f, -1, (8, 8), normalize=False)
+    var = cv2.boxFilter(hf * hf * f, -1, (8, 8), normalize=False) / np.maximum(n, 1)
+    ok = sel & (n > 24)
+    return float(np.sqrt(np.percentile(var[ok], 25))) if ok.sum() > 30 else 0.0
+
+
+def _match_border(fill: np.ndarray, photo: np.ndarray, mask: np.ndarray, amount: float) -> np.ndarray:
+    """Remove a low-frequency offset between the fill's rim and the photo next to it."""
+    inner = (mask > 0) & (cv2.erode(mask, np.ones((7, 7), np.uint8), borderValue=255) == 0)
+    outer = ring(mask, 4) > 0
+    if inner.sum() < 20 or outer.sum() < 20:
+        return fill
+    r = max(6.0, float(cv2.distanceTransform((mask > 0).astype(np.uint8), cv2.DIST_L2, 3).max()))
+    blur = lambda a: cv2.GaussianBlur(a, (0, 0), r)  # noqa: E731
+    wo, wi = outer.astype(np.float32), inner.astype(np.float32)
+    mean_o = blur(photo * wo[..., None]) / (blur(wo) + 1e-4)[..., None]
+    mean_i = blur(fill * wi[..., None]) / (blur(wi) + 1e-4)[..., None]
+    # capped: a large step is a real edge in the scene, not drift
+    return fill + np.clip(mean_o - mean_i, -6, 6) * amount
 
 
 def refine(original: np.ndarray, result: np.ndarray, mask: np.ndarray,
-           strength: float = 0.6, seed: int = 0) -> np.ndarray:
-    """Blend ``result`` into ``original`` inside ``mask`` with seam/grain/colour fixes."""
+           strength: float = 0.6, seed: int = 0, inplace: bool = False) -> np.ndarray:
+    """Blend ``result`` into ``original`` inside ``mask`` with border/grain/seam fixes.
+
+    Only pixels *outside* the hole are used from ``original``, so it may be the same array
+    as ``result`` (saves two full-size copies of a phone photo)."""
     strength = float(np.clip(strength, 0.0, 1.0))
     if strength == 0 or not mask.any():
         return result
-    mask_b = mask > 0
-    ring_b = _ring(mask, width=max(4, int(6 + 10 * strength))) > 0
+    out = result if inplace else result.copy()
+    for box in mask_groups(mask, gap=48):
+        x0, y0, x1, y1 = pad_box(box, 32, mask.shape)
+        s = np.s_[y0:y1, x0:x1]
+        m = mask[s]
+        hole, near = m > 0, ring(m, 16) > 0
+        photo = original[s].astype(np.float32)
+        fill = _match_border(result[s].astype(np.float32), photo, m, strength)
 
-    out = result
-    # edge-preserving cleanup of inpaint artefacts, only inside the hole
-    smooth = cv2.bilateralFilter(out, d=5, sigmaColor=20 + 30 * strength, sigmaSpace=5)
-    out = out.copy()
-    out[mask_b] = smooth[mask_b]
-    out = _color_match(out, mask_b, ring_b, amount=0.5 * strength)
-    out = _grain(out, original, mask_b, ring_b, amount=strength, seed=seed)
+        want = _noise_sigma(cv2.cvtColor(photo, cv2.COLOR_BGR2GRAY), near)
+        have = _noise_sigma(cv2.cvtColor(fill, cv2.COLOR_BGR2GRAY), hole)
+        missing = np.sqrt(max(0.0, want ** 2 - have ** 2)) * strength
+        if missing > 0.3:
+            noise = np.random.default_rng(seed).normal(0, 1, m.shape).astype(np.float32)
+            noise -= cv2.GaussianBlur(noise, (0, 0), 1.2)
+            fill += (noise * missing / max(float(noise.std()), 1e-3))[..., None]
 
-    # feathered composite so the boundary has no visible seam
-    feather = 1 + 2 * int(1 + 4 * strength)
-    soft = cv2.dilate(mask, np.ones((3, 3), np.uint8)).astype(np.float32) / 255.0
-    soft = cv2.GaussianBlur(soft, (feather, feather), 0)
-    soft = np.maximum(soft, mask_b.astype(np.float32))[:, :, None]
-    blended = out.astype(np.float32) * soft + original.astype(np.float32) * (1 - soft)
-    return np.clip(blended, 0, 255).astype(np.uint8)
+        # 2px feather. The rim outside the hole still holds a trace of the mark's soft edge.
+        soft = cv2.GaussianBlur((_dilate(m, 1) > 0).astype(np.float32), (5, 5), 0)
+        soft = np.maximum(soft, hole.astype(np.float32))[..., None]
+        blend = fill * soft + photo * (1 - soft)
+        touched = soft[..., 0] > 0
+        out[s][touched] = np.clip(blend[touched] + 0.5, 0, 255).astype(np.uint8)
+    return out
 
 
 def _unsharp(img, amount, radius):

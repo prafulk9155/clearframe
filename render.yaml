@@ -1,5 +1,5 @@
-# Render Blueprint - free tier (512 MB RAM): fast engine only.
-# For the LaMa AI engine use an instance with >= 2 GB RAM and set WITH_LAMA=1.
+# Render Blueprint - free tier (512 MB RAM): runs the bundled MI-GAN AI engine.
+# For the larger LaMa engine use an instance with >= 2 GB RAM and set WITH_LAMA=1.
 services:
   - type: web
     name: clearframe
@@ -20,4 +20,11 @@ services:
       - key: MAX_VIDEO_SECONDS
         value: "90"
       - key: ORT_THREADS
+        value: "1"
+      # return freed memory to the OS at once (a bit slower, but keeps the peak under 512 MB)
+      - key: MALLOC_ARENA_MAX
+        value: "2"
+      - key: MALLOC_MMAP_THRESHOLD_
+        value: "1000000"
+      - key: CODEC_THREADS
         value: "1"

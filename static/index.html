@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ClearFrame — remove watermarks & objects from images and video</title>
   <meta name="description" content="Paint over a watermark, logo or object and ClearFrame fills it in with AI inpainting. Works on images and videos." />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='13' fill='none' stroke='%234fd1a5' stroke-width='3'/><path d='M16 3a13 13 0 0 1 0 26z' fill='%234fd1a5'/></svg>" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -37,6 +38,7 @@
             <button class="tool" data-tool="color" title="Click a colour to select every pixel like it (C)">🎯 Colour</button>
           </div>
           <label class="size">Size <input type="range" id="brushSize" min="4" max="160" value="28" /><span id="brushVal">28</span></label>
+          <label class="size video-only hidden">Frame <input type="range" id="frameSeek" min="0" max="1" step="0.04" value="0" /></label>
           <label class="size">Tolerance <input type="range" id="tolerance" min="10" max="60" value="30" /><span id="tolVal">30</span></label>
           <div class="group">
             <button id="autoBtn" title="Suggest a mask automatically">✨ Auto-detect</button>
@@ -47,6 +49,7 @@
         </div>
         <div class="canvas-wrap" id="canvasWrap">
           <canvas id="view"></canvas>
+          <div class="brush-ring hidden" id="brushRing"></div>
           <div class="compare hidden" id="compare">
             <img id="beforeImg" alt="before" />
             <div class="after" id="afterClip"><img id="afterImg" alt="after" /></div>
@@ -70,12 +73,12 @@
       </label>
       <label class="video-only hidden">Temporal smoothing <span class="val" id="temporalVal">0.6</span>
         <input type="range" id="temporal" min="0" max="0.9" step="0.05" value="0.6" />
-        <small class="muted">Reduces flicker between frames</small>
+        <small class="muted">Reuse pixels from earlier frames: less flicker, faster</small>
       </label>
       <label>Output filter
         <select id="preset">
-          <option value="none">None</option>
-          <option value="natural" selected>Natural (denoise + light sharpen)</option>
+          <option value="none" selected>None (recommended)</option>
+          <option value="natural">Natural (denoise + light sharpen)</option>
           <option value="crisp">Crisp (local contrast)</option>
           <option value="vivid">Vivid</option>
           <option value="matte">Matte</option>
@@ -85,11 +88,12 @@
         <select id="fmt"><option value="png">PNG (lossless)</option><option value="jpg">JPG</option></select>
       </label>
 
-      <button class="primary" id="runBtn" disabled>Remove watermark</button>
+      <button class="primary" id="runBtn" disabled>Remove</button>
       <div class="progress hidden" id="progress"><div id="bar"></div><span id="progressText"></span></div>
       <div class="actions hidden" id="resultActions">
         <a class="button" id="downloadBtn" download>⬇ Download</a>
-        <button id="editAgainBtn">Edit mask again</button>
+        <button id="continueBtn">✚ Keep erasing</button>
+        <button id="editAgainBtn">Redo mask</button>
       </div>
       <p class="error hidden" id="error"></p>
       <p class="notice">Use only on media you own or have permission to edit. Removing a rights holder's watermark from their work can infringe copyright.</p>

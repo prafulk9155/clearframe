@@ -6,4 +6,5 @@ __pycache__
 tests
 docs
 models/*.onnx
+!models/migan_512.onnx
 *.mp4

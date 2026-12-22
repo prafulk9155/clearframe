@@ -1,16 +1,18 @@
 # ClearFrame
 
-**Live demo:** https://clearframe-l1n9.onrender.com (free hosting: the first load can take about a minute, and only the fast OpenCV engine is enabled)
+**Live demo:** https://clearframe-l1n9.onrender.com (free hosting: the first load can take about a minute)
 
 Remove watermarks, logos, timestamps and unwanted objects from **images and videos** in the browser.
 Paint over the mark (or let auto-detect find it), pick an engine, and download a refined, filtered result.
 
-- **Two engines** — `fast` (OpenCV Telea, no model) and `lama` (LaMa AI inpainting via ONNX Runtime, CPU or GPU)
+- **Three engines** — `migan` (MI-GAN AI, 13 MB, included, the default), `lama` (LaMa AI, 208 MB download, best quality) and `fast` (OpenCV, no AI, fallback)
+- **Native-resolution tiles** — every mark is repaired at full resolution, however big the photo is or how far apart the marks are
 - **Colour select** — click a colour (annotation pen, glow doodle, coloured logo) and every similar pixel is masked, glow halo included
-- **Auto-detect** — multi-frame consistency for static video overlays; top-hat morphology inside a box for images
-- **Refinement** — feathered seams, grain re-synthesis, LAB colour matching, edge-preserving cleanup
+- **Auto-detect** — multi-frame consistency for static video overlays; for images, draw a rough box and it tightens to the letters
+- **Refinement** — per mark: border matching, missing grain, feathered seams. Everything else in the photo stays bit-exact, with its rotation and colour profile
+- **Keep erasing** — continue on top of a result; several small passes beat one big mask
 - **Output filters** — Natural / Crisp / Vivid / Matte
-- **Video** — background jobs with progress, adaptive temporal smoothing (anti-flicker), audio kept, H.264 + faststart
+- **Video** — background jobs with progress, real pixels carried over from earlier frames along the camera motion (less flicker, AI runs only when needed), audio kept, H.264 + faststart
 - **Before/after slider**, undo, brush/box/eraser, keyboard shortcuts (`B` `R` `E` `C` `[` `]` `Ctrl+Z`), paste from clipboard
 
 How it works and why each piece was chosen: [docs/RESEARCH.md](docs/RESEARCH.md).
@@ -23,14 +25,14 @@ How it works and why each piece was chosen: [docs/RESEARCH.md](docs/RESEARCH.md)
 | --- | --- |
 | ![A box drawn over the text SAMPLE on a photo](docs/images/select.png) | ![Before and after slider with the text gone](docs/images/before-after.png) |
 
-Made with the `fast` engine. Sample photo: "coffee" from scikit-image, by Rachel Michetti (CC0).
+Made with the included `migan` engine. Sample photo: "coffee" from scikit-image, by Rachel Michetti (CC0).
 
 ## Run locally
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt          # also needs ffmpeg on PATH
-bash scripts/download_model.sh           # optional: enables the LaMa AI engine (~208 MB)
+bash scripts/download_model.sh           # optional: adds the larger LaMa engine (~208 MB)
 uvicorn app.main:app --reload
 # open http://localhost:8000
 ```
@@ -42,11 +44,11 @@ docker compose up -d --build                         # http://SERVER:8000
 DOMAIN=erase.example.com docker compose --profile https up -d --build   # auto-HTTPS via Caddy
 ```
 
-`docker build .` alone gives the small fast-engine image; add `--build-arg WITH_LAMA=1` for the AI model (compose does this).
+`docker build .` includes the MI-GAN engine; add `--build-arg WITH_LAMA=1` for LaMa too (compose does this).
 
 ### Deploy free on Render
 
-`render.yaml` is a Blueprint: in Render choose **New → Blueprint**, pick this repo, deploy. The free plan (512 MB) runs the fast engine; it sleeps after ~15 min idle, so the first request takes ~1 min.
+`render.yaml` is a Blueprint: in Render choose **New → Blueprint**, pick this repo, deploy. The free plan (512 MB) runs MI-GAN: a 12 MP photo peaks around 430 MB. 720p video peaks around 500 MB and 1080p around 600 MB, so use a bigger instance for HD video. The free plan sleeps after ~15 min idle, so the first request takes ~1 min.
 
 ### Deploy on an Oracle Cloud Always-Free VM (Ampere ARM)
 
@@ -69,7 +71,7 @@ If you front it with your own nginx instead, set `client_max_body_size 300m;` an
 | GET | `/api/health` | – | engines, presets, limits |
 | POST | `/api/image/inpaint` | `image`, `mask` (PNG, white = remove), `engine`, `refine_strength` 0–1, `preset`, `fmt` png\|jpg | image bytes |
 | POST | `/api/image/color-mask` | `image`, `colors` (#rrggbb,…), `tolerance`, `grow` | `{mask: dataURL}` |
-| POST | `/api/image/detect` | `image`, optional ROI `x y w h` | `{mask: dataURL}` |
+| POST | `/api/image/detect` | `image`, box `x y w h` | `{mask: dataURL \| null}` |
 | POST | `/api/video/detect` | `video` | `{mask: dataURL \| null}` |
 | POST | `/api/video/inpaint` | `video`, `mask`, `engine`, `refine_strength`, `preset`, `temporal` 0–0.9 | `{job_id}` |
 | GET | `/api/jobs/{id}` | – | status, progress |
@@ -84,7 +86,9 @@ curl -F image=@photo.jpg -F mask=@mask.png -F engine=lama -F preset=natural \
 
 | Var | Default | |
 |---|---|---|
-| `LAMA_MODEL_PATH` | `models/lama_fp32.onnx` | LaMa ONNX model; app falls back to `fast` if missing |
+| `MIGAN_MODEL_PATH` | `models/migan_512.onnx` | MI-GAN model (in the repo; rebuilt with `scripts/export_migan.py`) |
+| `LAMA_MODEL_PATH` | `models/lama_fp32.onnx` | LaMa model; used as the default when present |
+| `CODEC_THREADS` | 0 (all cores) | video threads; set 1 to save RAM |
 | `MAX_IMAGE_MB` / `MAX_IMAGE_SIDE` | 25 / 6000 | image limits |
 | `MAX_VIDEO_MB` / `MAX_VIDEO_SECONDS` | 300 / 600 | video limits |
 | `VIDEO_WORKERS` | 1 | concurrent video jobs |
@@ -96,10 +100,10 @@ curl -F image=@photo.jpg -F mask=@mask.png -F engine=lama -F preset=natural \
 ```
 static/ (vanilla JS, no build)      app/
   canvas mask editor  ──HTTP──►   main.py     FastAPI routes, limits, job queue
-  compare slider                  engines.py  OpenCV + LaMa (crop strategy)
-  job polling                     detect.py   auto mask (video multi-frame / image top-hat)
+  compare slider                  engines.py  MI-GAN / LaMa / OpenCV, native-resolution tiles
+  job polling                     detect.py   auto mask (video multi-frame / image strokes in a box)
                                   refine.py   seams, grain, colour, presets
-                                  video.py    cv2 decode → inpaint → temporal blend → ffmpeg pipe (+audio)
+                                  video.py    cv2 decode → propagate or inpaint → ffmpeg pipe (+audio)
 ```
 
 ## Tests
@@ -116,8 +120,8 @@ video auto-detect hits >60% of the watermark, video jobs return MP4 with audio.
 2. ProPainter GPU worker for flow-guided video inpainting
 3. Redis/RQ job queue + object storage for horizontal scaling
 4. Moving-watermark tracking (per-frame masks)
-5. Client-side LaMa via onnxruntime-web/WebGPU for zero-upload image mode
+5. Run MI-GAN in the browser (onnxruntime-web/WebGPU): no upload, no server CPU
 
 ## License
 
-MIT for the code. LaMa model weights: Apache-2.0 (advimman/lama, ONNX export by Carve).
+MIT for the code. MI-GAN model weights: MIT, (c) 2024 Picsart AI Research (`models/LICENSE-MIGAN`). LaMa model weights: Apache-2.0 (advimman/lama, ONNX export by Carve).
