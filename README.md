@@ -1,5 +1,7 @@
 # ClearFrame
 
+**Live demo:** https://clearframe-l1n9.onrender.com (free hosting: the first load can take about a minute, and only the fast OpenCV engine is enabled)
+
 Remove watermarks, logos, timestamps and unwanted objects from **images and videos** in the browser.
 Paint over the mark (or let auto-detect find it), pick an engine, and download a refined, filtered result.
 
