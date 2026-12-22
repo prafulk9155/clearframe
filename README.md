@@ -17,6 +17,14 @@ How it works and why each piece was chosen: [docs/RESEARCH.md](docs/RESEARCH.md)
 
 > Use only on media you own or are licensed to edit. Removing a rights holder's watermark can infringe copyright.
 
+## Preview
+
+| 1. Mark it | 2. Compare before and after |
+| --- | --- |
+| ![A box drawn over the text SAMPLE on a photo](docs/images/select.png) | ![Before and after slider with the text gone](docs/images/before-after.png) |
+
+Made with the `fast` engine. Sample photo: "coffee" from scikit-image, by Rachel Michetti (CC0).
+
 ## Run locally
 
 ```bash
