@@ -4,7 +4,7 @@ const $ = (id) => document.getElementById(id);
 const S = {
   mode: "image", file: null, W: 0, H: 0, base: null, tool: "brush", size: 28,
   drawing: false, last: null, rectStart: null, rectNow: null, undo: [],
-  objectURLs: [], pollTimer: null,
+  objectURLs: [], pollTimer: null, original: null, name: "", video: null, job: 0,
 };
 const view = $("view"), vctx = view.getContext("2d");
 const mask = document.createElement("canvas"), mctx = mask.getContext("2d");
@@ -14,8 +14,7 @@ const tint = document.createElement("canvas"), tctx = tint.getContext("2d");
 fetch("/api/health").then((r) => r.json()).then((h) => {
   const sel = $("engine");
   sel.innerHTML = h.engines.map((e) => `<option value="${e.id}" ${e.default ? "selected" : ""}>${e.label}</option>`).join("");
-  $("engineStatus").textContent = h.engines.some((e) => e.id === "lama")
-    ? "AI engine ready" : "Fast engine only (AI model not installed)";
+  $("engineStatus").textContent = h.engines.some((e) => e.ai) ? "AI ready" : "Basic mode (AI model missing)";
 }).catch(() => { $("engineStatus").textContent = "API offline"; });
 
 // ---------- mode tabs ----------
@@ -28,7 +27,7 @@ function setMode(mode) {
   $("fileInput").accept = mode === "image" ? "image/*" : "video/*";
   $("dropHint").textContent = mode === "image" ? "PNG, JPG, WEBP" : "MP4, MOV, WEBM — static watermark/logo";
   document.querySelector(".drop-inner strong").textContent = mode === "image" ? "Drop an image" : "Drop a video";
-  $("runBtn").textContent = mode === "image" ? "Remove watermark" : "Process video";
+  $("runBtn").textContent = mode === "image" ? "Remove" : "Process video";
   reset();
 }
 
@@ -48,7 +47,8 @@ function track(url) { S.objectURLs.push(url); return url; }
 async function load(file) {
   const isVideo = file.type.startsWith("video/");
   if (isVideo !== (S.mode === "video")) setMode(isVideo ? "video" : "image");
-  S.file = file;
+  S.file = S.original = file;
+  S.name = file.name.replace(/\.[^.]+$/, "") || (isVideo ? "video" : "image");
   showError("");
   try {
     S.base = isVideo ? await firstFrame(file) : await loadImage(track(URL.createObjectURL(file)));
@@ -71,19 +71,25 @@ function loadImage(src) {
 
 function firstFrame(file) {
   return new Promise((res, rej) => {
-    const v = document.createElement("video");
+    const v = S.video = document.createElement("video");
     v.muted = true; v.playsInline = true; v.preload = "auto";
     v.src = track(URL.createObjectURL(file));
     v.onerror = () => rej(new Error("browser cannot decode this video"));
-    v.onloadeddata = () => { v.currentTime = Math.min(0.1, (v.duration || 1) / 2); };
+    const c = document.createElement("canvas");
+    v.onloadeddata = () => {
+      $("frameSeek").max = v.duration || 1;
+      $("frameSeek").value = v.currentTime = Math.min(0.1, (v.duration || 1) / 2);
+    };
     v.onseeked = () => {
-      const c = document.createElement("canvas");
-      c.width = v.videoWidth; c.height = v.videoHeight;
+      if (!c.width || c.width !== v.videoWidth) { c.width = v.videoWidth; c.height = v.videoHeight; }
       c.getContext("2d").drawImage(v, 0, 0);
+      if (S.base === c) render();
       res(c);
     };
   });
 }
+// the mark may only be visible later in the clip, so any frame can be painted on
+$("frameSeek").addEventListener("input", (e) => { if (S.video) S.video.currentTime = +e.target.value; });
 
 // ---------- rendering ----------
 let raf = 0;
@@ -126,7 +132,9 @@ function pt(e) {
 function rectOf(a, b) { return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) }; }
 function pushUndo() {
   S.undo.push(mctx.getImageData(0, 0, S.W, S.H));
-  if (S.undo.length > 12) S.undo.shift();
+  // a 24 MP photo needs ~100 MB per step: cap by memory, not only by count
+  const keep = Math.max(2, Math.min(20, Math.floor(300e6 / (S.W * S.H * 4))));
+  while (S.undo.length > keep) S.undo.shift();
 }
 function stroke(a, b) {
   mctx.globalCompositeOperation = S.tool === "erase" ? "destination-out" : "source-over";
@@ -145,7 +153,8 @@ async function pickColor(p) {
   const hex = "#" + [d[0], d[1], d[2]].map((v) => v.toString(16).padStart(2, "0")).join("");
   $("hint").textContent = `Selecting everything close to ${hex}…`;
   const fd = new FormData();
-  fd.append("image", await new Promise((r) => c.toBlob(r, "image/png")), "frame.png");
+  // photos: send the original file (a PNG re-encode of a phone photo can exceed the upload limit)
+  fd.append("image", S.mode === "image" ? S.file : await new Promise((r) => c.toBlob(r, "image/png")), "frame.png");
   fd.append("colors", hex);
   fd.append("tolerance", $("tolerance").value);
   try {
@@ -193,8 +202,9 @@ function undo() { const d = S.undo.pop(); if (d) { mctx.putImageData(d, 0, 0); r
 $("clearBtn").addEventListener("click", () => { pushUndo(); mctx.clearRect(0, 0, S.W, S.H); render(); updateRun(); });
 $("newBtn").addEventListener("click", reset);
 window.addEventListener("keydown", (e) => {
-  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+  if (e.target.tagName === "SELECT" || !S.base || view.classList.contains("hidden")) return;
   if ((e.ctrlKey || e.metaKey) && e.key === "z") { e.preventDefault(); undo(); }
+  else if (e.ctrlKey || e.metaKey || e.altKey) return;
   else if (e.key === "b") setTool("brush");
   else if (e.key === "r") setTool("rect");
   else if (e.key === "e") setTool("erase");
@@ -203,13 +213,20 @@ window.addEventListener("keydown", (e) => {
   else if (e.key === "]") { $("brushSize").value = S.size = Math.min(160, S.size + 4); $("brushVal").textContent = S.size; }
 });
 
-function maskBBox() {
-  const d = mctx.getImageData(0, 0, S.W, S.H).data;
-  let x0 = S.W, y0 = S.H, x1 = -1, y1 = -1;
-  for (let y = 0; y < S.H; y++) for (let x = 0; x < S.W; x++) {
-    if (d[(y * S.W + x) * 4 + 3] > 0) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+const probeCanvas = document.createElement("canvas");
+function maskBBox() { // scanned on a small copy: a full 24 MP scan froze the page after every stroke
+  const f = Math.min(1, 800 / Math.max(S.W, S.H)), w = Math.ceil(S.W * f), h = Math.ceil(S.H * f);
+  probeCanvas.width = w; probeCanvas.height = h;
+  const x2 = probeCanvas.getContext("2d", { willReadFrequently: true });
+  x2.drawImage(mask, 0, 0, w, h);
+  const d = x2.getImageData(0, 0, w, h).data;
+  let x0 = w, y0 = h, x1 = -1, y1 = -1;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (d[(y * w + x) * 4 + 3] > 0) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
   }
-  return x1 < 0 ? null : { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+  if (x1 < 0) return null;
+  const X = Math.floor(x0 / f), Y = Math.floor(y0 / f);
+  return { x: X, y: Y, w: Math.min(S.W, Math.ceil((x1 + 1) / f)) - X, h: Math.min(S.H, Math.ceil((y1 + 1) / f)) - Y };
 }
 function hasMask() { return !!S.base && S.W > 0 && !!maskBBox(); }
 function updateRun() { $("runBtn").disabled = !S.file || !hasMask(); }
@@ -236,6 +253,10 @@ async function applyMaskURL(url, merge = false) {
 // ---------- auto-detect ----------
 $("autoBtn").addEventListener("click", async () => {
   if (!S.file) return;
+  if (S.mode === "image" && !hasMask()) {
+    setTool("rect");
+    return showError("Draw a rough box around the mark first. Auto-detect then tightens it to the letters.");
+  }
   const btn = $("autoBtn"); btn.disabled = true; btn.textContent = "Detecting…"; showError("");
   try {
     const fd = new FormData();
@@ -263,6 +284,7 @@ async function api(url, body) {
 }
 
 $("runBtn").addEventListener("click", async () => {
+  const job = ++S.job; // a result that arrives after "New file" must not be shown
   showError(""); setBusy(true);
   const fd = new FormData();
   fd.append(S.mode === "image" ? "image" : "video", S.file);
@@ -273,17 +295,19 @@ $("runBtn").addEventListener("click", async () => {
   try {
     if (S.mode === "image") {
       fd.append("fmt", $("fmt").value);
-      progress(0.5, "Inpainting…");
+      progress(0.5, "Removing…");
       const r = await api("/api/image/inpaint", fd);
-      const url = track(URL.createObjectURL(await r.blob()));
-      showImageResult(url, `${r.headers.get("X-Engine")} · ${r.headers.get("X-Process-Ms")} ms`);
+      const blob = await r.blob();
+      if (job !== S.job) return;
+      S.result = new File([blob], S.name, { type: blob.type });
+      showImageResult(track(URL.createObjectURL(blob)), `${r.headers.get("X-Engine")} · ${r.headers.get("X-Process-Ms")} ms`);
     } else {
       fd.append("temporal", $("temporal").value);
       progress(0, "Uploading…");
       const { job_id } = await api("/api/video/inpaint", fd).then((r) => r.json());
       await pollJob(job_id);
     }
-  } catch (e) { showError(e.message); setBusy(false); }
+  } catch (e) { if (job === S.job) { showError(e.message); setBusy(false); } }
 });
 
 function pollJob(id) {
@@ -303,14 +327,14 @@ function pollJob(id) {
 
 function showImageResult(url, meta) {
   setBusy(false);
-  const beforeURL = track(URL.createObjectURL(S.file));
+  const beforeURL = track(URL.createObjectURL(S.original));
   $("beforeImg").src = beforeURL; $("afterImg").src = url;
   view.classList.add("hidden"); $("compare").classList.remove("hidden");
   setCompare(50);
   const ext = $("fmt").value;
   $("downloadBtn").href = url;
-  $("downloadBtn").download = (S.file.name.replace(/\.[^.]+$/, "") || "image") + `-clean.${ext}`;
-  $("resultActions").classList.remove("hidden");
+  $("downloadBtn").download = S.name + `-clean.${ext}`;
+  $("resultActions").classList.remove("hidden"); $("continueBtn").classList.remove("hidden");
   $("hint").textContent = `Done (${meta}). Drag across the image to compare.`;
 }
 function showVideoResult(url, secs) {
@@ -318,8 +342,8 @@ function showVideoResult(url, secs) {
   const v = $("resultVideo"); v.src = url;
   view.classList.add("hidden"); v.classList.remove("hidden");
   $("downloadBtn").href = url;
-  $("downloadBtn").download = (S.file.name.replace(/\.[^.]+$/, "") || "video") + "-clean.mp4";
-  $("resultActions").classList.remove("hidden");
+  $("downloadBtn").download = S.name + "-clean.mp4";
+  $("resultActions").classList.remove("hidden"); $("continueBtn").classList.add("hidden");
   $("hint").textContent = `Done in ${secs}s.`;
 }
 function showEditor() {
@@ -328,10 +352,30 @@ function showEditor() {
   $("resultVideo").classList.add("hidden"); $("resultVideo").removeAttribute("src");
   $("resultActions").classList.add("hidden");
   $("hint").textContent = S.mode === "image"
-    ? "Paint over the watermark. Tip: draw a rough box around text, then Auto-detect to tighten the mask to the letters."
-    : "Paint over the watermark on this frame — the mask applies to every frame. Auto-detect finds static logos for you.";
+    ? "Paint over what you want to remove, a little past its edges. For text, draw a rough box, then Auto-detect tightens it to the letters."
+    : "Paint over the logo. The mask applies to every frame. Not visible yet? Move the Frame slider. Auto-detect finds static logos.";
 }
 $("editAgainBtn").addEventListener("click", showEditor);
+// keep erasing on top of the result: several small passes beat one big mask
+$("continueBtn").addEventListener("click", async () => {
+  S.base = await loadImage(track(URL.createObjectURL(S.result)));
+  S.file = S.result;
+  mctx.clearRect(0, 0, S.W, S.H); S.undo = [];
+  showEditor(); render(); updateRun();
+});
+
+// ---------- brush cursor ----------
+const ringEl = $("brushRing");
+function moveRing(e) {
+  const on = (S.tool === "brush" || S.tool === "erase") && e.pointerType !== "touch";
+  ringEl.classList.toggle("hidden", !on);
+  view.style.cursor = on ? "none" : "crosshair";
+  const r = $("canvasWrap").getBoundingClientRect();
+  ringEl.style.width = ringEl.style.height = S.size + "px";
+  ringEl.style.transform = `translate(${e.clientX - r.left - S.size / 2}px, ${e.clientY - r.top - S.size / 2}px)`;
+}
+view.addEventListener("pointermove", moveRing);
+view.addEventListener("pointerleave", () => ringEl.classList.add("hidden"));
 $("compareSlider").addEventListener("input", (e) => setCompare(+e.target.value));
 function setCompare(v) {
   $("compareSlider").value = v;
@@ -348,7 +392,7 @@ function progress(p, text) { $("bar").style.width = Math.round(p * 100) + "%"; $
 function showError(m) { $("error").textContent = m; $("error").classList.toggle("hidden", !m); }
 
 function reset() {
-  clearTimeout(S.pollTimer);
+  clearTimeout(S.pollTimer); S.job++; S.video = null; S.original = S.result = null;
   S.objectURLs.forEach(URL.revokeObjectURL); S.objectURLs = [];
   S.file = null; S.base = null; S.undo = [];
   $("fileInput").value = "";

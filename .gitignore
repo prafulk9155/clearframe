@@ -3,6 +3,7 @@ __pycache__/
 .pytest_cache/
 .venv/
 models/*.onnx
+!models/migan_512.onnx
 models/*.part
 *.mp4
 !tests/**/*.mp4
